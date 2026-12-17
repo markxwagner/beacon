@@ -18,6 +18,7 @@ p{margin:0}
 .warn{font-size:14px;opacity:.8}
 #go{background:var(--acc);color:#1a1200;font-size:18px}
 #err{color:#ff8a8a;min-height:1.5em}
+a{color:var(--acc)}
 #run{position:fixed;inset:0;display:none;background:#000}
 #vid{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
 #ov{position:absolute;inset:0;width:100%;height:100%}
@@ -33,6 +34,7 @@ p{margin:0}
 <body>
 <div id="start">
   <h1>Beacon</h1>
+  <p id="role"></p>
   <p>Both people open this page and tap Start. Each phone flashes and watches for the other. When the phones see each other, both switch to a slow blink and buzz, then stop.</p>
   <div class="modes">
     <label><input type="radio" name="mode" value="torch" checked><span><b>Flashlight</b> — rear LED flashes, rear camera watches. Hold the phone like you're taking a photo. Brightest; best at a distance.</span></label>
@@ -54,17 +56,18 @@ p{margin:0}
 <script>
 {
 // ---- CORE START (pure detection logic; also used by the test harness) ----
-const F = {seek: 4, ack: 2, found: 1};          // flash rates in Hz; square waves, odd harmonics only, so no overlap
+// Flash rates in Hz per phone. Each phone flashes its own rates and listens only for the other's,
+// so its own reflections are ignored. Square waves have odd harmonics only; none of these collide.
+const RATES = {1: {seek: 4, ack: 2}, 2: {seek: 3, ack: 1.5}}, SLOW_HZ = 1;
 const GW = 64, GH = 48, N = GW * GH;              // analysis grid
-const MIN_WIN_MS = 1200;                          // shortest listening window worth analyzing
+const WIN_MS = 2000, MIN_WIN_MS = 1600;           // sliding analysis window
 const MIN_AMP = 5, MIN_PURITY = 0.55, MIN_CONTRAST = 8, MIN_H3 = 0.12, MAX_H3 = 0.7, HITS_NEEDED = 3;
-const DET = ['seek', 'ack'];                      // rates that count as detections (1 Hz is for human eyes only)
 
 // frames: [{t (ms), d: Float32Array(N), brightness with frame mean removed}]
 // Each cell is detrended (mean + linear drift removed) before measuring each flash rate.
-function analyze(frames) {
+function analyze(frames, rates) {
   const K = frames.length, res = {};
-  const keys = DET;
+  const keys = Object.keys(rates);
   let tbar = 0; for (const f of frames) tbar += f.t; tbar /= K;
   const tc = new Float32Array(K); let Stt = 0;
   for (let i = 0; i < K; i++) { tc[i] = (frames[i].t - tbar) / 1000; Stt += tc[i] * tc[i]; }
@@ -74,7 +77,7 @@ function analyze(frames) {
     A[k] = new Float32Array(N); B[k] = new Float32Array(N);
     C[k] = new Float32Array(K); S[k] = new Float32Array(K); sc[k] = ss[k] = ct[k] = st[k] = 0;
     for (let i = 0; i < K; i++) {
-      const w = 2 * Math.PI * F[k] * frames[i].t / 1000;
+      const w = 2 * Math.PI * rates[k] * frames[i].t / 1000;
       C[k][i] = Math.cos(w); S[k][i] = Math.sin(w);
       sc[k] += C[k][i]; ss[k] += S[k][i]; ct[k] += tc[i] * C[k][i]; st[k] += tc[i] * S[k][i];
     }
@@ -108,7 +111,7 @@ function analyze(frames) {
       // 3rd harmonic: a real on/off flash is a square wave (3rd ≈ 1/3 of fundamental); aliased lamp flicker is ~a sine (≈ 0).
       let a3 = 0, b3 = 0, c3s = 0, s3s = 0, c3t = 0, s3t = 0;
       for (let i = 0; i < K; i++) {
-        const w = 6 * Math.PI * F[k] * frames[i].t / 1000, c = Math.cos(w), s = Math.sin(w), x = frames[i].d[bi];
+        const w = 6 * Math.PI * rates[k] * frames[i].t / 1000, c = Math.cos(w), s = Math.sin(w), x = frames[i].d[bi];
         a3 += x * c; b3 += x * s; c3s += c; s3s += s; c3t += tc[i] * c; s3t += tc[i] * s;
       }
       a3 -= mu * c3s + be * c3t; b3 -= mu * s3s + be * s3t;
@@ -129,14 +132,13 @@ function passes(r) { return r.amp >= MIN_AMP && r.purity >= MIN_PURITY && r.cont
 // ---- CORE END ----
 
 const LOST_MS = 15000, EVAL_MS = 100;
-// Half-duplex: flash for a random 1.5–2.5 s, then go dark and listen for a random 1.5–2.5 s.
-// Only frames taken while our own light is off are analyzed, so our reflections can't be mistaken for the other phone.
-const ON_MS = [1500, 2500], OFF_MS = [1500, 2500], SETTLE_MS = 400;
-// After finding: keep sending the 2 Hz acknowledgment long enough for the other phone to catch it, then blink slowly for people.
-const CONFIRM_MS = 5000, SLOW_MS = 4000;
-const rnd = ([a, b]) => a + Math.random() * (b - a);
-let cycT0 = 0, cycOn = 0, cycOff = 0, darkSince = null;
+// After finding: keep sending the acknowledgment briefly so the other phone catches it, then blink slowly for people.
+const CONFIRM_MS = 3000, SLOW_MS = 4000;
 const $ = id => document.getElementById(id);
+// Which phone this is comes from the address: ...beacon/?1 or ...beacon/?2 (#1 / #2 also work).
+const tail = (location.search || location.hash).replace(/^[?#]/, '');
+const ROLE = /^[12]$/.test(tail) ? +tail : null;
+const MINE = ROLE ? RATES[ROLE] : null, THEIRS = ROLE ? RATES[3 - ROLE] : null;
 const video = $('vid'), ov = $('ov'), octx = ov.getContext('2d'), flashEl = $('flash');
 const cv = document.createElement('canvas'); cv.width = GW; cv.height = GH;
 const cx = cv.getContext('2d', {willReadFrequently: true});
@@ -163,7 +165,7 @@ function beep(freq, ms, delay = 0) {
 function buzz(p) { try { navigator.vibrate && navigator.vibrate(p); } catch (e) {} }
 
 function setState(s) {
-  state = s; stateT = performance.now(); cycT0 = 0; darkSince = null; frames = [];
+  state = s; stateT = performance.now();
   if (s === 'seek') { hits = {k: null, i: -1, n: 0}; det = null; }
   if (s === 'ack') { lastSeen = stateT; buzz(150); beep(880, 120); }
   if (s === 'found') { buzz([300, 120, 300, 120, 600]); beep(660, 150); beep(990, 250, 180); }
@@ -181,20 +183,16 @@ function onFrame(now) {
   for (let i = 0, j = 0; i < N; i++, j += 4) { const v = 0.3 * px[j] + 0.59 * px[j + 1] + 0.11 * px[j + 2]; d[i] = v; sum += v; }
   const m = sum / N; for (let i = 0; i < N; i++) d[i] -= m;
   fpsN++; if (now - fpsT > 1000) { fps = fpsN * 1000 / (now - fpsT); fpsN = 0; fpsT = now; }
-  const listening = darkSince !== null && !torchOn && now - darkSince > SETTLE_MS;
-  if (listening) {
-    frames.push({t: now, d});
-    if (now - lastEval >= EVAL_MS && now - frames[0].t >= MIN_WIN_MS) { lastEval = now; evaluate(now); }
-  } else if (frames.length) {
-    frames = []; hits = {k: null, i: -1, n: 0}; det = null;
-  }
+  frames.push({t: now, d});
+  while (now - frames[0].t > WIN_MS) frames.shift();
+  if (now - lastEval >= EVAL_MS && now - frames[0].t >= MIN_WIN_MS) { lastEval = now; evaluate(now); }
   if (state === 'ack' && now - lastSeen > LOST_MS) setState('seek');
   video.requestVideoFrameCallback(onFrame);
 }
 
 function evaluate(t) {
-  scores = analyze(frames);
-  const targets = state === 'seek' || state === 'ack' ? DET : [];
+  scores = analyze(frames, THEIRS);
+  const targets = state === 'seek' || state === 'ack' ? ['seek', 'ack'] : [];
   let hit = null;
   for (const k of targets) { const r = scores[k]; if (passes(r) && (!hit || r.purity > hit.purity)) hit = r; }
   if (hit) {
@@ -220,8 +218,7 @@ function setTorch(on) {
 function draw() {
   const dbg = scores ? Object.values(scores).map(r =>
     `${r.k.padEnd(5)} amp ${r.amp.toFixed(0).padStart(3)}  pur ${r.purity.toFixed(2)}  con ${r.contrast.toFixed(0).padStart(3)}  h3 ${r.h3.toFixed(2)}${passes(r) ? ' ✓' : ''}`).join('\n') : '';
-  const phase = darkSince !== null ? 'listening' : (state === 'seek' || state === 'ack') ? 'flashing' : '';
-  $('dbg').textContent = `${fps.toFixed(0)} fps   ${state} ${phase}\n${dbg}`;
+  $('dbg').textContent = `phone ${ROLE}   ${fps.toFixed(0)} fps   ${state}\nlooking for phone ${3 - ROLE}:\n${dbg}`;
   if (mode !== 'torch') return;
   const dpr = devicePixelRatio || 1, W = ov.clientWidth * dpr, H = ov.clientHeight * dpr;
   if (ov.width !== W || ov.height !== H) { ov.width = W; ov.height = H; }
@@ -240,18 +237,9 @@ function tick() {
   const now = performance.now();
   if (state === 'found' && now - stateT > CONFIRM_MS + SLOW_MS) setState('done');
   let on = false;
-  if (state === 'seek' || state === 'ack') {
-    if (!cycT0 || now > cycT0 + cycOn + cycOff) { cycT0 = now; cycOn = rnd(ON_MS); cycOff = rnd(OFF_MS); }
-    const e = now - cycT0;
-    if (e < cycOn) { on = (e / 1000 * F[state]) % 1 < 0.5; darkSince = null; }
-    else if (darkSince === null) darkSince = now;
-  } else {
-    darkSince = null;
-    if (state === 'found') {
-      const e = now - stateT;
-      on = ((e / 1000) * (e < CONFIRM_MS ? F.ack : F.found)) % 1 < 0.5;
-    }
-  }
+  const e = (now - stateT) / 1000;
+  if (state === 'seek' || state === 'ack') on = (e * MINE[state]) % 1 < 0.5;
+  else if (state === 'found') on = (e * (e * 1000 < CONFIRM_MS ? MINE.ack : SLOW_HZ)) % 1 < 0.5;
   if (mode === 'screen') flashEl.style.background = on ? '#fff' : '#000';
   else setTorch(on);
   draw();
@@ -298,6 +286,12 @@ function stopAll() {
 }
 
 $('go').addEventListener('click', start);
+if (ROLE) {
+  $('role').innerHTML = `<b>This is phone ${ROLE}.</b> The other person opens the address ending in <a href="?${3 - ROLE}">?${3 - ROLE}</a>.`;
+} else {
+  $('role').innerHTML = 'Add <b>?1</b> or <b>?2</b> to the end of the address, one on each phone: <a href="?1">phone 1</a> · <a href="?2">phone 2</a>.';
+  $('go').disabled = true; $('go').style.opacity = 0.4;
+}
 $('stop').addEventListener('click', () => state === 'done' ? setState('seek') : stopAll());
 document.addEventListener('visibilitychange', () => { if (document.hidden && running) stopAll(); });
 }
