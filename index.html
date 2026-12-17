@@ -25,6 +25,8 @@ a{color:var(--acc)}
 #flash{position:absolute;inset:0;background:#000;display:none}
 #run.screen #flash{display:block}
 #run.screen #ov{display:none}
+/* Flashlight mode: keep the camera running but don't show its pulsing preview; the overlay shows the camera's frame and any detection. */
+#run.torch #vid{opacity:.02}
 #hud{position:absolute;left:0;right:0;top:0;padding:16px;display:flex;flex-direction:column;align-items:center;gap:8px;pointer-events:none}
 #status{font-size:22px;font-weight:700;padding:10px 18px;border-radius:999px;background:#000000b8;color:#fff;text-align:center}
 #dbg{font:12px/1.4 ui-monospace,monospace;background:#000000a8;color:#cfe;padding:6px 10px;border-radius:8px;white-space:pre}
@@ -223,9 +225,14 @@ function draw() {
   const dpr = devicePixelRatio || 1, W = ov.clientWidth * dpr, H = ov.clientHeight * dpr;
   if (ov.width !== W || ov.height !== H) { ov.width = W; ov.height = H; }
   octx.clearRect(0, 0, W, H);
-  if (!det || !video.videoWidth) return;
+  if (!video.videoWidth) return;
   const sc = Math.min(W / video.videoWidth, H / video.videoHeight);
   const vw = video.videoWidth * sc, vh = video.videoHeight * sc, x0 = (W - vw) / 2, y0 = (H - vh) / 2;
+  octx.lineWidth = 1.5 * dpr; octx.strokeStyle = '#ffffff40';
+  octx.strokeRect(x0, y0, vw, vh);                                     // what the camera sees
+  octx.beginPath(); octx.moveTo(W / 2 - 12 * dpr, H / 2); octx.lineTo(W / 2 + 12 * dpr, H / 2);
+  octx.moveTo(W / 2, H / 2 - 12 * dpr); octx.lineTo(W / 2, H / 2 + 12 * dpr); octx.stroke();
+  if (!det) return;
   const cw = vw / GW, ch = vh / GH, gx = det.i % GW, gy = det.i / GW | 0;
   octx.lineWidth = 4 * dpr;
   octx.strokeStyle = hits.n >= HITS_NEEDED ? '#3ddc84' : '#ffb020';
