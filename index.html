@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Beacon</title>
+<style>
+:root{--bg:#0b1020;--ink:#eef2ff;--acc:#ffb020;--ok:#3ddc84}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;overflow:hidden}
+button{font:inherit;font-weight:600;border:0;border-radius:12px;padding:14px 20px;min-height:48px;cursor:pointer}
+#start{position:fixed;inset:0;overflow:auto;padding:24px;display:flex;flex-direction:column;gap:16px;max-width:520px;margin:auto}
+h1{font-size:40px;line-height:1.05;margin:8px 0 0}
+p{margin:0}
+.modes{display:grid;gap:10px}
+.modes label{display:flex;gap:12px;align-items:flex-start;padding:14px;border-radius:12px;background:#ffffff14;cursor:pointer}
+.modes input{margin-top:4px;width:20px;height:20px;flex:none}
+.warn{font-size:14px;opacity:.8}
+#go{background:var(--acc);color:#1a1200;font-size:18px}
+#err{color:#ff8a8a;min-height:1.5em}
+#run{position:fixed;inset:0;display:none;background:#000}
+#vid{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+#ov{position:absolute;inset:0;width:100%;height:100%}
+#flash{position:absolute;inset:0;background:#000;display:none}
+#run.screen #flash{display:block}
+#run.screen #ov{display:none}
+#hud{position:absolute;left:0;right:0;top:0;padding:16px;display:flex;flex-direction:column;align-items:center;gap:8px;pointer-events:none}
+#status{font-size:22px;font-weight:700;padding:10px 18px;border-radius:999px;background:#000000b8;color:#fff;text-align:center}
+#dbg{font:12px/1.4 ui-monospace,monospace;background:#000000a8;color:#cfe;padding:6px 10px;border-radius:8px;white-space:pre}
+#stop{position:absolute;bottom:28px;left:50%;transform:translateX(-50%);background:#fff;color:#000}
+</style>
+</head>
+<body>
+<div id="start">
+  <h1>Beacon</h1>
+  <p>Both people open this page and tap Start. Each phone flashes and watches for the other. When the phones see each other, both switch to a slow blink and buzz, then stop.</p>
+  <div class="modes">
+    <label><input type="radio" name="mode" value="torch" checked><span><b>Flashlight</b> — rear LED flashes, rear camera watches. Hold the phone like you're taking a photo. Brightest; best at a distance.</span></label>
+    <label><input type="radio" name="mode" value="screen"><span><b>Screen</b> — screen flashes, front camera watches. Hold the screen toward the crowd. Use if the flashlight mode won't start.</span></label>
+  </div>
+  <button id="go">Start</button>
+  <p id="err"></p>
+  <p class="warn">Flashing light warning: this page flashes at 1–4 times per second. Don't use it around anyone sensitive to flashing lights.</p>
+</div>
+
+<div id="run">
+  <video id="vid" playsinline muted></video>
+  <canvas id="ov"></canvas>
+  <div id="flash"></div>
+  <div id="hud"><div id="status"></div><div id="dbg"></div></div>
+  <button id="stop">Stop</button>
+</div>
+
+<script>
+{
+// ---- CORE START (pure detection logic; also used by the test harness) ----
+const F = {seek: 4, ack: 2, found: 1};          // flash rates in Hz; square waves, odd harmonics only, so no overlap
+const GW = 64, GH = 48, N = GW * GH;              // analysis grid
+const WIN_MS = 2000;                              // analysis window
+const MIN_AMP = 5, MIN_PURITY = 0.3, MIN_CONTRAST = 8, HITS_NEEDED = 3;
+
+// frames: [{t (ms), d: Float32Array(N), brightness with frame mean removed}]
+function analyze(frames) {
+  const K = frames.length, res = {};
+  const keys = Object.keys(F);
+  const S1 = new Float32Array(N), S2 = new Float32Array(N);
+  const A = {}, B = {}, C = {}, S = {}, sc = {}, ss = {};
+  for (const k of keys) {
+    A[k] = new Float32Array(N); B[k] = new Float32Array(N);
+    C[k] = new Float32Array(K); S[k] = new Float32Array(K); sc[k] = 0; ss[k] = 0;
+    for (let i = 0; i < K; i++) {
+      const w = 2 * Math.PI * F[k] * frames[i].t / 1000;
+      C[k][i] = Math.cos(w); S[k][i] = Math.sin(w); sc[k] += C[k][i]; ss[k] += S[k][i];
+    }
+  }
+  for (let i = 0; i < K; i++) {
+    const d = frames[i].d;
+    for (let p = 0; p < N; p++) { const v = d[p]; S1[p] += v; S2[p] += v * v; }
+    for (const k of keys) {
+      const c = C[k][i], s = S[k][i], Ak = A[k], Bk = B[k];
+      for (let p = 0; p < N; p++) { Ak[p] += d[p] * c; Bk[p] += d[p] * s; }
+    }
+  }
+  for (const k of keys) {
+    const amps = new Float32Array(N); let best = -1, bi = 0;
+    for (let p = 0; p < N; p++) {
+      const mu = S1[p] / K, a = A[k][p] - mu * sc[k], b = B[k][p] - mu * ss[k];
+      const amp = 2 * Math.sqrt(a * a + b * b) / K;
+      amps[p] = amp; if (amp > best) { best = amp; bi = p; }
+    }
+    const mu = S1[bi] / K, v = S2[bi] / K - mu * mu;
+    const med = amps.slice().sort()[N >> 1];
+    res[k] = {
+      k, i: bi, amp: best,
+      purity: v > 0 ? (best * best / 2) / v : 0,     // share of the cell's variance at this rate
+      contrast: best / Math.max(med, 0.05),          // point-like vs. whole-scene (own reflections)
+    };
+  }
+  return res;
+}
+function passes(r) { return r.amp >= MIN_AMP && r.purity >= MIN_PURITY && r.contrast >= MIN_CONTRAST; }
+// ---- CORE END ----
+
+const FOUND_MS = 5000, LOST_MS = 10000, EVAL_MS = 100;
+const $ = id => document.getElementById(id);
+const video = $('vid'), ov = $('ov'), octx = ov.getContext('2d'), flashEl = $('flash');
+const cv = document.createElement('canvas'); cv.width = GW; cv.height = GH;
+const cx = cv.getContext('2d', {willReadFrequently: true});
+const TEXT = {
+  seek: 'Searching… point toward them',
+  ack: 'Spotted them — signaling back',
+  found: 'Found each other!',
+  done: 'Done',
+};
+let mode = 'torch', stream = null, track = null, wake = null, actx = null;
+let running = false, state = 'idle', stateT = 0, lastSeen = 0, lastEval = 0;
+let frames = [], hits = {k: null, i: -1, n: 0}, det = null, scores = null;
+let torchOn = false, torchBusy = false, torchWant = false;
+let fpsN = 0, fpsT = 0, fps = 0;
+
+function beep(freq, ms, delay = 0) {
+  if (!actx) return;
+  try {
+    const o = actx.createOscillator(), g = actx.createGain(), t = actx.currentTime + delay / 1000;
+    o.frequency.value = freq; g.gain.value = 0.25; o.connect(g).connect(actx.destination);
+    o.start(t); o.stop(t + ms / 1000);
+  } catch (e) {}
+}
+function buzz(p) { try { navigator.vibrate && navigator.vibrate(p); } catch (e) {} }
+
+function setState(s) {
+  state = s; stateT = performance.now();
+  if (s === 'seek') { hits = {k: null, i: -1, n: 0}; det = null; }
+  if (s === 'ack') { lastSeen = stateT; buzz(150); beep(880, 120); }
+  if (s === 'found') { buzz([300, 120, 300, 120, 600]); beep(660, 150); beep(990, 250, 180); }
+  if (s === 'done') buzz(80);
+  $('status').textContent = TEXT[s] || '';
+  $('status').style.background = s === 'found' || s === 'done' ? '#1f8f4ee8' : '#000000b8';
+  $('stop').textContent = s === 'done' ? 'Search again' : 'Stop';
+}
+
+function onFrame(now) {
+  if (!running) return;
+  cx.drawImage(video, 0, 0, GW, GH);
+  const px = cx.getImageData(0, 0, GW, GH).data, d = new Float32Array(N);
+  let sum = 0;
+  for (let i = 0, j = 0; i < N; i++, j += 4) { const v = 0.3 * px[j] + 0.59 * px[j + 1] + 0.11 * px[j + 2]; d[i] = v; sum += v; }
+  const m = sum / N; for (let i = 0; i < N; i++) d[i] -= m;
+  frames.push({t: now, d});
+  while (frames.length && now - frames[0].t > WIN_MS) frames.shift();
+  fpsN++; if (now - fpsT > 1000) { fps = fpsN * 1000 / (now - fpsT); fpsN = 0; fpsT = now; }
+  if (now - lastEval >= EVAL_MS && frames.length >= 20) { lastEval = now; evaluate(now); }
+  video.requestVideoFrameCallback(onFrame);
+}
+
+function evaluate(t) {
+  scores = analyze(frames);
+  const targets = state === 'seek' ? ['seek', 'ack'] : state === 'ack' ? ['ack', 'found', 'seek'] : [];
+  let hit = null;
+  for (const k of targets) { const r = scores[k]; if (passes(r) && (!hit || r.purity > hit.purity)) hit = r; }
+  if (hit) {
+    const near = hits.i >= 0 && Math.abs(hit.i % GW - hits.i % GW) <= 3 && Math.abs((hit.i / GW | 0) - (hits.i / GW | 0)) <= 3;
+    hits = {k: hit.k, i: hit.i, n: near && hits.k === hit.k ? hits.n + 1 : 1};
+    det = hit;
+  } else { hits = {k: null, i: -1, n: 0}; det = null; }
+  const confirmed = hits.n >= HITS_NEEDED;
+  if (confirmed) lastSeen = t;
+  if (state === 'seek' && confirmed) setState('ack');
+  else if (state === 'ack') {
+    if (confirmed && (hits.k === 'ack' || hits.k === 'found')) setState('found');
+    else if (t - lastSeen > LOST_MS) setState('seek');
+  }
+}
+
+function setTorch(on) {
+  torchWant = on;
+  if (torchBusy || torchOn === on || !track) return;
+  torchBusy = true;
+  track.applyConstraints({advanced: [{torch: on}]})
+    .catch(() => {})
+    .finally(() => { torchOn = on; torchBusy = false; if (running && torchWant !== torchOn) setTorch(torchWant); });
+}
+
+function draw() {
+  const dbg = scores ? Object.values(scores).map(r =>
+    `${r.k.padEnd(5)} amp ${r.amp.toFixed(0).padStart(3)}  pur ${r.purity.toFixed(2)}  con ${r.contrast.toFixed(0).padStart(3)}${passes(r) ? ' ✓' : ''}`).join('\n') : '';
+  $('dbg').textContent = `${fps.toFixed(0)} fps   state ${state}\n${dbg}`;
+  if (mode !== 'torch') return;
+  const dpr = devicePixelRatio || 1, W = ov.clientWidth * dpr, H = ov.clientHeight * dpr;
+  if (ov.width !== W || ov.height !== H) { ov.width = W; ov.height = H; }
+  octx.clearRect(0, 0, W, H);
+  if (!det || !video.videoWidth) return;
+  const sc = Math.min(W / video.videoWidth, H / video.videoHeight);
+  const vw = video.videoWidth * sc, vh = video.videoHeight * sc, x0 = (W - vw) / 2, y0 = (H - vh) / 2;
+  const cw = vw / GW, ch = vh / GH, gx = det.i % GW, gy = det.i / GW | 0;
+  octx.lineWidth = 4 * dpr;
+  octx.strokeStyle = hits.n >= HITS_NEEDED ? '#3ddc84' : '#ffb020';
+  octx.strokeRect(x0 + (gx - 2) * cw, y0 + (gy - 2) * ch, cw * 5, ch * 5);
+}
+
+function tick() {
+  if (!running) return;
+  const now = performance.now();
+  if (state === 'found' && now - stateT > FOUND_MS) setState('done');
+  const f = F[state];
+  const on = f ? ((now - stateT) / 1000 * f) % 1 < 0.5 : false;
+  if (mode === 'screen') flashEl.style.background = on ? '#fff' : '#000';
+  else setTorch(on);
+  draw();
+  requestAnimationFrame(tick);
+}
+
+async function start() {
+  $('err').textContent = '';
+  mode = document.querySelector('input[name=mode]:checked').value;
+  if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) { $('err').textContent = 'This browser is too old. Use current Chrome.'; return; }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({audio: false, video: {
+      facingMode: {ideal: mode === 'torch' ? 'environment' : 'user'},
+      width: {ideal: 640}, height: {ideal: 480}, frameRate: {ideal: 30}}});
+  } catch (e) { $('err').textContent = `Camera unavailable (${e.name}). The page must be opened over https, with camera permission allowed.`; return; }
+  track = stream.getVideoTracks()[0];
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  if (mode === 'torch' && !caps.torch) { stopStream(); $('err').textContent = "This phone's browser can't control the flashlight. Use Screen mode."; return; }
+  if (caps.exposureCompensation) { try { await track.applyConstraints({advanced: [{exposureCompensation: Math.max(caps.exposureCompensation.min, -2)}]}); } catch (e) {} }
+  video.srcObject = stream;
+  try { await video.play(); } catch (e) {}
+  try { wake = await navigator.wakeLock?.request('screen'); } catch (e) {}
+  try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch (e) {}
+  if (mode === 'screen') { try { await document.documentElement.requestFullscreen(); } catch (e) {} }
+  $('start').style.display = 'none'; $('run').style.display = 'block'; $('run').className = mode;
+  frames = []; scores = null; torchOn = false; running = true;
+  setState('seek');
+  video.requestVideoFrameCallback(onFrame);
+  requestAnimationFrame(tick);
+}
+
+function stopStream() {
+  if (track && torchOn) { try { track.applyConstraints({advanced: [{torch: false}]}); } catch (e) {} }
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; track = null; torchOn = false;
+}
+
+function stopAll() {
+  running = false; state = 'idle';
+  stopStream();
+  try { wake && wake.release(); } catch (e) {} wake = null;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  $('run').style.display = 'none'; $('start').style.display = 'flex';
+}
+
+$('go').addEventListener('click', start);
+$('stop').addEventListener('click', () => state === 'done' ? setState('seek') : stopAll());
+document.addEventListener('visibilitychange', () => { if (document.hidden && running) stopAll(); });
+}
+</script>
+</body>
+</html>
